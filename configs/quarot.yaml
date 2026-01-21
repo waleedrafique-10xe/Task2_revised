@@ -1,0 +1,13 @@
+device: cuda
+evaluation:
+    tasks:
+        MMMU_DEV_VAL:
+            class: MMMUDataset
+            dataset: MMMU_DEV_VAL
+output_dir: output/quarot
+quantization:
+    outlier_reduction:
+        algorithm: QuaRot
+        online: false
+    pipeline:
+        - outlier_reduction
