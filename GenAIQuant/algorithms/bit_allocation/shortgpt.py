@@ -253,31 +253,41 @@ class ShortGpt(BitAllocation):
         model_type = model.meta.model_type
 
         calib_dataloader = None
-        if model_type == ModelType.VLM:
-            logger.info(f"Loading processor for {model.model_id}")
-            processor = AutoProcessor.from_pretrained(model.model_id, use_fast=True)
+        # if model_type == ModelType.VLM:
+        #     logger.info(f"Loading processor for {model.model_id}")
+        #     processor = AutoProcessor.from_pretrained(model.model_id, use_fast=True)
 
-            logger.info(f"Getting calibration data from {self.config.dataset_name}")
-            calib_dataloader = get_vlm_calib_dataset(
-                processor,
-                dataset_name="HuggingFaceH4/llava-instruct-mix-vsft",
-                num_samples=self.config.num_samples,
-            )
+        #     logger.info(f"Getting calibration data from {self.config.dataset_name}")
+        #     calib_dataloader = get_vlm_calib_dataset(
+        #         processor,
+        #         dataset_name="HuggingFaceH4/llava-instruct-mix-vsft",
+        #         num_samples=self.config.num_samples,
+        #     )
 
-        elif model_type == ModelType.LLM:
-            logger.info(f"Loading tokenizer for {model.model_id}")
+        # elif model_type == ModelType.LLM:
+        #     logger.info(f"Loading tokenizer for {model.model_id}")
 
-            tokenizer = AutoTokenizer.from_pretrained(model.model_id)
+        #     tokenizer = AutoTokenizer.from_pretrained(model.model_id)
 
-            logger.info(f"Getting calibration data from {self.config.dataset_name}")
+        #     logger.info(f"Getting calibration data from {self.config.dataset_name}")
 
-            calib_dataloader: list[tuple[torch.Tensor, ...]] = get_calib_dataset(
-                tokenizer=tokenizer,
-                dataset_name=self.config.dataset_name,
-                num_samples=self.config.num_samples,
-                split="train",
-                seq_len=self.config.seq_len,
-            )
+        #     calib_dataloader: list[tuple[torch.Tensor, ...]] = get_calib_dataset(
+        #         tokenizer=tokenizer,
+        #         dataset_name=self.config.dataset_name,
+        #         num_samples=self.config.num_samples,
+        #         split="train",
+        #         seq_len=self.config.seq_len,
+        #     )
+
+        dataset = DatasetProvider()
+        calib_dataloader = dataset.get(
+            name_or_path=self.config.dataset_name if model_type == ModelType.LLM else 'llava-instruct-mix-vsft',
+            num_samples=self.config.num_samples,
+            split='train',
+            seqlen=self.config.seq_len if model_type == ModelType.LLM else None,
+            process_dataset=True,
+            model=model
+        )
 
         assert calib_dataloader is not None
 

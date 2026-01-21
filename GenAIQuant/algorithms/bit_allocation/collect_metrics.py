@@ -169,13 +169,18 @@ def collect_metrics(
 
     with torch.no_grad():
         for batch in tqdm(calib_loader, desc="Collecting Statistics"):
-            if model.meta.model_type == ModelType.LLM:
-                model.model(batch[0].to(input_device))
-            else:
-                input_kwargs = {
+            # if model.meta.model_type == ModelType.LLM:
+            #     model.model(batch[0].to(input_device))
+            # else:
+            #     input_kwargs = {
+            #         key: value.to(device=input_device) for key, value in batch.items()
+            #     }
+            #     model.model(**input_kwargs)
+            print(f'batch is {batch}')
+            input_kwargs = {
                     key: value.to(device=input_device) for key, value in batch.items()
                 }
-                model.model(**input_kwargs)
+            model.model(**input_kwargs)
 
     for hook in hooks:
         hook.remove()
