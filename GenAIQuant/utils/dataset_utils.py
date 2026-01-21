@@ -6,7 +6,8 @@ from typing import Optional
 
 import torch
 from datasets import Dataset, DatasetDict, load_dataset
-from transformers import ProcessorMixin
+from transformers import ProcessorMixin, AutoProcessor, AutoTokenizer
+from GenAIQuant.model_preparer.utils import ModelType
 
 from ..logger import logger
 
@@ -32,14 +33,154 @@ class DatasetProvider:
         self.cache_dir = Path(cache_root).expanduser()
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
+    @staticmethod
+    def get_dataset(
+        dataset,
+        num_samples,
+        seqlen,
+        tokenizer
+    ) -> list[dict[str, torch.Tensor]]:
+        # Initialize the column names which are present in datasets 
+        # and we are interested in. Below mentioned column names are present
+        # in Wikitext and redpajama
+        preferred_columns = {
+            "text",
+            "sentence",
+            "content"
+        }
+        found_column = None
+
+        if len(dataset) == 0:
+            raise ValueError("Dataset is empty.")
+
+        train_loader = []
+        random.seed(42)
+        for column in preferred_columns:
+            if column in dataset.column_names:
+                found_column = column
+                break
+
+        if found_column is None:
+            raise ValueError(
+                f'No valid column found in {dataset.column_names}'
+            )
+
+        raw_text = tokenizer("\n\n".join(dataset[found_column]), return_tensors="pt")
+
+        if seqlen >= raw_text.input_ids.shape[1]:
+            raise ValueError(
+                f"Sequence length {seqlen} is too long for input"
+                f"length {raw_text.input_ids.shape[1]}. Either provide a\
+                larger dataset or reduce 'training_seqlen' in config file"
+            )
+
+        for _ in range(num_samples):
+            i = random.randint(0, raw_text.input_ids.shape[1] - seqlen - 1)
+            j = i + seqlen
+            inp = raw_text.input_ids[:, i:j]
+            tar = inp.clone()
+            tar[:, :-1] = -100
+            train_loader.append({'input_ids':inp, 'labels':tar})
+        return train_loader
+    
+    @staticmethod
+    def get_vlm_dataset(
+        dataset,
+        processor,
+        num_samples: int = 128,
+        oversample_factor: int = 3,
+    ) -> list[dict[str, torch.Tensor]]:
+        # grab a bit extra
+        sampled_iter = itertools.islice(dataset, num_samples * oversample_factor)
+
+        sampled_list = list(sampled_iter)
+        random.shuffle(sampled_list)
+
+        logger.info(f"Downloaded {len(sampled_list)} samples")
+
+        calib_data = []
+
+        # TODO: 6D nesting doesn''t look good
+        for i, sample in enumerate(sampled_list):
+            if len(calib_data) == num_samples:
+                break
+            images = []
+            messages = []
+
+            for turn in sample["messages"]:
+                content = []
+
+                for count, item in enumerate(turn["content"]):
+                    if item["type"] == "text" and item["text"] is not None:
+                        content.append({"type": "text", "text": item["text"]})
+                    elif item["type"] == "image":
+                        # collect the PIL image and insert an image placeholder
+                        image = sample["images"][item["index"]]
+                        images.append(image)
+                        content.append(
+                            {
+                                "type": "image",
+                                "resized_width": 336,
+                                "resized_height": 336,
+                                "image": image,
+                            }
+                        )
+                messages.append({"role": turn["role"], "content": content})
+
+            prompt = processor.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
+            )
+
+            try:
+                from qwen_vl_utils import process_vision_info
+
+                image_inputs, video_inputs = process_vision_info(messages)
+                inputs = processor(
+                    text=prompt,
+                    images=image_inputs,
+                    videos=video_inputs,
+                    padding=True,
+                    return_tensors="pt",
+                )
+
+            except ValueError as e:
+                logger.warning(
+                    f"Found an invalid image with error: {e}. Skipping this sample"
+                )
+                continue
+
+            calib_data.append(inputs)
+
+        max_seqlen = max([x["input_ids"].shape[1] for x in calib_data])
+        pad_token_id = processor.tokenizer.pad_token_type_id
+
+        for data in calib_data:
+            data["input_ids"] = torch.nn.functional.pad(
+                data["input_ids"],
+                (0, max_seqlen - data["input_ids"].shape[1]),
+                value=pad_token_id,
+            )
+            data["attention_mask"] = torch.nn.functional.pad(
+                data["attention_mask"],
+                (0, max_seqlen - data["attention_mask"].shape[1]),
+                value=1,
+            )
+
+        assert len(calib_data) == num_samples
+        logger.info(f"Obtained {num_samples} samples from {dataset}")
+        return calib_data
+
     def get(
         self,
         name_or_path: str,
         processor: ProcessorMixin | None = None,
-        num_samples: Optional[int] = None,
-        split: Optional[str] = None,
+        num_samples: int | None = None,
+        split: str | None = None,
         shuffle: bool = False,
         oversample_factor: int = 3,
+        process_dataset: str | None = None,
+        seqlen: int | None = None,
+        model: torch.nn.Module | None = None,
     ) -> Dataset | DatasetDict:
         """
         Load a dataset from Hugging Face or a local path and provide to user as required
@@ -65,96 +206,26 @@ class DatasetProvider:
             raise ValueError(
                 f"'{name_or_path}' is neither a supported dataset name nor a valid path."
             )
-        if data_type == "visual":
-            # grab a bit extra
-            self._dataset = ds
-            if num_samples != None:
-                sampled_iter = itertools.islice(ds, num_samples * oversample_factor)
-            else:
-                raise ValueError(
-                    f"Expected value for num_samples is integer for sampled_iter but found {num_samples}"
+
+        if process_dataset:
+            if model and model.meta.model_type == ModelType.LLM:
+                print('It is a Language model \n\n\n\n\n\n')
+                tokenizer = AutoTokenizer.from_pretrained(model.model_id)
+                ds = DatasetProvider.get_dataset(
+                    dataset=ds,
+                    num_samples=num_samples,
+                    seqlen=seqlen,
+                    tokenizer=tokenizer,
                 )
-            sampled_list = list(sampled_iter)
-            random.shuffle(sampled_list)
-
-            logger.info(f"Downloaded {len(sampled_list)} samples")
-
-            calib_data = []
-
-            for sample in sampled_list:
-                if len(calib_data) == num_samples:
-                    break
-                images = []
-                messages = []
-
-                for turn in sample["messages"]:  # type: ignore
-                    content = []
-                    for item in turn["content"]:
-                        if item["type"] == "text" and item["text"] is not None:
-                            content.append({"type": "text", "text": item["text"]})
-                        elif item["type"] == "image":
-                            # collect the PIL image and insert an image placeholder
-                            images.append(sample["images"][item["index"]])
-                            content.append({"type": "image"})
-                    messages.append({"role": turn["role"], "content": content})
-
-                if processor.chat_template is None:
-                    text_parts = []
-                    for message in messages:
-                        for item in message["content"]:
-                            if item["type"] == "text":
-                                text_parts.append(item["text"])
-                            elif item["type"] == "image":
-                                text_parts.append(
-                                    processor.tokenizer.special_tokens_map["boi_token"]
-                                )
-                    prompt = "\n\n".join(text_parts)
-
-                else:
-                    prompt = processor.apply_chat_template(
-                        messages, tokenize=False, add_generation_prompt=True
-                    )
-
-                try:
-                    inputs = processor(
-                        text=prompt, images=images, padding=True, return_tensors="pt"
-                    )
-                except ValueError as e:
-                    logger.warning(
-                        f"Found an invalid image with error: {e}. Skipping this sample"
-                    )
-                    continue
-
-                calib_data.append(inputs)
-
-            max_seqlen = max([x["input_ids"].shape[1] for x in calib_data])
-            pad_token_id = processor.tokenizer.pad_token_type_id
-
-            for data in calib_data:
-                data["input_ids"] = torch.nn.functional.pad(
-                    data["input_ids"],
-                    (0, max_seqlen - data["input_ids"].shape[1]),
-                    value=pad_token_id,
+            elif model and model.meta.model_type == ModelType.VLM:
+                print('It is a Vision model \n\n\n\n\n\n')
+                processor = AutoProcessor.from_pretrained(model.model_id, use_fast=True)
+                ds = DatasetProvider.get_vlm_dataset(
+                    dataset=ds,
+                    processor=processor,
+                    num_samples=num_samples,
+                    oversample_factor=oversample_factor
                 )
-                data["attention_mask"] = torch.nn.functional.pad(
-                    data["attention_mask"],
-                    (0, max_seqlen - data["attention_mask"].shape[1]),
-                    value=1,
-                )
-                # ^ assumes everything is 1 in mask. will fail assumption is violated
-
-                data["token_type_ids"] = torch.nn.functional.pad(
-                    data["token_type_ids"],
-                    (0, max_seqlen - data["token_type_ids"].shape[1]),
-                    value=0,
-                )
-                # ^ we assume token_type_ids is a mask that determines which tokens
-                # come from the image. Everything else (including padded tokens)
-                # should be zero as well
-
-            assert len(calib_data) == num_samples
-            logger.info(f"Obtained {num_samples} samples from {self._dataset_name}")
-            return calib_data
         else:
             # Optionally shuffle and select a sample
             if num_samples is not None:
@@ -167,10 +238,9 @@ class DatasetProvider:
                     ds = ds.shuffle()
                     print(num_samples)
                 ds = ds.select(range(min(num_samples, len(ds))))
-
             self._dataset = ds
             self._dataset_name = name_or_path
-            return ds
+        return ds
 
     def _is_huggingface_dataset(self, name: str) -> bool:
         """

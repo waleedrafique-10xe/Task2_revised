@@ -19,6 +19,7 @@ from GenAIQuant.algorithms.outlier_reduction.quarot.qutils import get_rotation_m
 from GenAIQuant.interfaces import RotationMatrices
 from GenAIQuant.model_preparer.utils import ModelType
 from GenAIQuant.utils import get_nested_attr
+from GenAIQuant.utils.dataset_utils import DatasetProvider
 
 from ..base import OutlierReduction
 from .optimizer import SGDG
@@ -227,11 +228,13 @@ class SpinQuant(OutlierReduction):
             layers[i].self_attn.R2 = RotateModule(Q2, self.device)
 
         original_model.config.use_cache = False
-        calibration_datasets = datasets.load_dataset(
-            "Salesforce/wikitext", "wikitext-2-raw-v1"
-        )
+        # calibration_datasets = datasets.load_dataset(
+        #     "Salesforce/wikitext", "wikitext-2-raw-v1"
+        # )
+        dataset = DatasetProvider()
+        calibration_datasets = dataset.get(name_or_path='wikitext', split='train')
         train_data = CustomJsonDataset(
-            calibration_datasets["train"],
+            calibration_datasets,
             tokenizer,
             block_size=self.seqlen,
         )
